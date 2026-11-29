@@ -404,3 +404,25 @@ pytest
 The suite covers the connection lifecycle — who owns a link, and what happens to one that
 arrives after its requester has gone. Those are races, so the fake client can be held
 mid-connect rather than timed with sleeps.
+
+## Fork notes (sarconus/bt-proxy, branch `scanner-liveness-mtu`)
+
+Built on pete-jorgensen's `scanner-liveness` branch (connection ownership,
+advertisement liveness, honest RSSI) with one addition: MTU negotiation
+hardening in `bt_proxy/ble_manager.py`.
+
+BlueZ can report a link up before GATT discovery populated characteristics;
+bleak's `_acquire_mtu()` then raises `StopIteration`, the connection silently
+stays at MTU 23, and devices that stream long frames (a JBD BMS, for example)
+never deliver data — a silent failure that cost an 11-hour outage. The patched
+path waits for characteristics, retries negotiation, and fails the connect when
+a negotiable device still did not get a usable MTU, so the retry loop reconnects
+instead of keeping a dead link. Read-only devices keep the old behaviour, since
+MTU 23 is correct for them.
+
+`Dockerfile.mtu-fix` layers the patch on an existing image:
+
+```sh
+docker build -t bt-proxy:scanner-liveness .
+docker build -f Dockerfile.mtu-fix -t bt-proxy:scanner-liveness-mtu .
+```

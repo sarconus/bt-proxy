@@ -1,0 +1,6 @@
+# Derived image: pete-jorgensen's scanner-liveness work plus the MTU hardening.
+# Build the base first (docker build -t bt-proxy:scanner-liveness .), then:
+#   docker build -f Dockerfile.mtu-fix -t bt-proxy:scanner-liveness-mtu .
+ARG BASE=bt-proxy:scanner-liveness
+FROM ${BASE}
+COPY bt_proxy/ble_manager.py /app/bt_proxy/ble_manager.py

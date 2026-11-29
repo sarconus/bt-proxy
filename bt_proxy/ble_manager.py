@@ -46,6 +46,15 @@ logger = logging.getLogger(__name__)
 # Default MTU for BLE connections
 DEFAULT_MTU = 23
 MTU_ACQUIRE_TIMEOUT = 10.0
+# BlueZ can report a link as up before GATT discovery has populated
+# characteristics. Negotiating MTU at that instant raises StopIteration in bleak
+# ("coroutine raised StopIteration") and the link silently stays at MTU 23, which
+# cannot carry long frames (JBD BMS et al): the device looks connected and then
+# never delivers data. Wait for characteristics, retry, and fail the connect when
+# a device that *could* negotiate still did not.
+MTU_READY_WAIT = 5.0
+MTU_ACQUIRE_RETRIES = 2
+MTU_ACQUIRE_RETRY_DELAY = 2.0
 
 # Connection retry settings
 CONNECT_TIMEOUT = 30.0
@@ -243,23 +252,77 @@ class BLEConnection:
         logger.info("Connected to %s (MTU=%d)", self.mac, self.mtu_size)
 
     async def _acquire_mtu(self) -> None:
-        """Ask Bleak/BlueZ to negotiate and cache the ATT MTU."""
+        """Ask Bleak/BlueZ to negotiate and cache the ATT MTU.
+
+        A link that "connected" before GATT discovery finished has no writable or
+        notifying characteristic yet, so bleak's _acquire_mtu raises
+        StopIteration and the connection stays at MTU 23. For devices that stream
+        frames longer than 20 bytes that is a silent failure: the link is up, the
+        client is happy, and no data ever arrives. So wait for discovery, retry
+        negotiation, and fail the connect when it should have worked but didn't.
+        """
         if not self.client:
             return
+
+        deadline = time.monotonic() + MTU_READY_WAIT
+        chars: list[BleakGATTCharacteristic] = []
+        while time.monotonic() < deadline:
+            try:
+                services = self.client.services
+                chars = list(services.characteristics.values()) if services else []
+            except Exception:
+                chars = []
+            if chars:
+                break
+            await asyncio.sleep(0.5)
 
         backend = getattr(self.client, "_backend", self.client)
         acquire_mtu = getattr(backend, "_acquire_mtu", None)
         if acquire_mtu is not None:
-            try:
-                await asyncio.wait_for(acquire_mtu(), timeout=MTU_ACQUIRE_TIMEOUT)
-            except Exception as e:
-                # MTU acquire is best-effort and a hiccup shouldn't fail a good
-                # connection — but "Not connected"/"NoReply" here means the link
-                # is actually dead (phantom connection / wedged daemon), so let
-                # it propagate to fail the connect rather than report MTU=23.
-                if _is_link_dead_error(e):
-                    raise
-                logger.warning("Failed to acquire MTU for %s: %s", self.mac, e)
+            last_error: Exception | None = None
+            for attempt in range(1, MTU_ACQUIRE_RETRIES + 1):
+                try:
+                    await asyncio.wait_for(acquire_mtu(), timeout=MTU_ACQUIRE_TIMEOUT)
+                    last_error = None
+                    break
+                except Exception as e:
+                    last_error = e
+                    # "Not connected"/"NoReply" means the link itself is gone
+                    # (phantom connection / wedged daemon) — fail immediately.
+                    if _is_link_dead_error(e):
+                        raise
+                    logger.warning(
+                        "MTU acquire attempt %d/%d for %s failed: %s",
+                        attempt,
+                        MTU_ACQUIRE_RETRIES,
+                        self.mac,
+                        e,
+                    )
+                    if attempt < MTU_ACQUIRE_RETRIES:
+                        await asyncio.sleep(MTU_ACQUIRE_RETRY_DELAY)
+
+            if last_error is not None:
+                if not chars:
+                    raise BleakError(
+                        f"GATT services for {self.mac} were not resolved "
+                        f"(no characteristics after {MTU_READY_WAIT:.0f}s)"
+                    )
+                can_negotiate = any(
+                    ("write-without-response" in c.properties) or ("notify" in c.properties)
+                    for c in chars
+                )
+                if can_negotiate:
+                    # Reconnecting is the only way to get a usable MTU.
+                    raise BleakError(
+                        f"MTU negotiation failed for {self.mac}: {last_error}"
+                    )
+                # Read-only device: MTU 23 is fine, don't fail the link.
+                logger.warning(
+                    "Failed to acquire MTU for %s (read-only device, keeping MTU=%d): %s",
+                    self.mac,
+                    self._mtu_size,
+                    last_error,
+                )
 
         mtu_size = getattr(backend, "_mtu_size", None)
         if isinstance(mtu_size, int) and mtu_size >= DEFAULT_MTU:
